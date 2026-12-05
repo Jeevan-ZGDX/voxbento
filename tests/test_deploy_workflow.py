@@ -32,12 +32,13 @@ def deployment(tmp_path: Path) -> tuple[Path, Path, str, dict[str, str]]:
     git(remote, "init", "-b", "main")
     (remote / "release.txt").write_text("old")
     (remote / "Caddyfile").write_text("candidate config")
-    (remote / ".gitignore").write_text(".env\n")
+    (remote / ".gitignore").write_text(".env\n.deploy-tag\n")
     git(remote, "add", ".")
     git(remote, "commit", "-m", "Old release")
     live = tmp_path / "live"
     git(tmp_path, "clone", str(remote), str(live))
     (live / ".env").write_text("SECRET_KEY=test-only\n")
+    (live / ".deploy-tag").write_text("prev-tag\n")
     (remote / "release.txt").write_text("new")
     git(remote, "commit", "-am", "Candidate release")
     candidate = git(remote, "rev-parse", "HEAD")
@@ -48,15 +49,20 @@ def deployment(tmp_path: Path) -> tuple[Path, Path, str, dict[str, str]]:
 name=$(basename "$0")
 printf '%s|%s|%s|%s\\n' "$name" "$*" "$PWD" "$(cat "$LIVE/release.txt")" >> "$CALLS"
 case "$name:$*" in
-  docker:*build*) stage=build ;;
+  docker:*exec*)
+    if [ "${LIVE_BOOTHS:-0}" -gt 0 ]; then printf '%s\\n' "$LIVE_BOOTHS"; else printf '0\\n'; fi
+    exit 0 ;;
+  docker:*pull*) stage=pull ;;
   docker:*run*) stage=preflight
     test "$(cat release.txt)" = new || exit 91
     test -f .env || exit 92 ;;
+  docker:*"ps -q portal"*)
+    if [ "${LIVE_BOOTHS:-0}" -gt 0 ]; then printf 'cid-123\\n'; fi
+    exit 0 ;;
   sudo:*validate*) stage=caddy ;;
   sudo:install*) stage=install ;;
   sudo:mv*) stage=rename ;;
   sudo:*reload*) stage=reload ;;
-  docker:*"volume inspect"*) exit 1 ;;
   curl:*)
     if [ "$FAIL_STAGE" = health ]; then printf 503; else printf 200; fi
     exit 0 ;;
@@ -72,6 +78,9 @@ if [ "$FAIL_STAGE" = "$stage" ]; then exit 42; fi
     script = workflow["jobs"]["deploy"]["steps"][1]["with"]["script"]
     assert "cd /home/ubuntu/voxbento" in script
     script = script.replace("cd /home/ubuntu/voxbento", f"cd {shlex.quote(str(live))}")
+    script = script.replace(
+        'backup_dir="/var/backups/voxbento"', f"backup_dir={shlex.quote(str(tmp_path / 'backups'))}"
+    )
     env = {
         "HOME": str(tmp_path),
         "PATH": f"{binaries}:{os.environ['PATH']}",
@@ -79,21 +88,24 @@ if [ "$FAIL_STAGE" = "$stage" ]; then exit 42; fi
         "CALLS": str(tmp_path / "calls"),
         "TMPDIR": str(tmp_path),
         "FAIL_STAGE": "",
+        "DEPLOY_TAG": "new-tag",
+        "FORCE_DEPLOY": "false",
+        "LIVE_BOOTHS": "0",
     }
     return live, tmp_path, candidate, {**env, "DEPLOY_SCRIPT": script}
 
 
-def run_deployment(env: dict[str, str], stage: str) -> subprocess.CompletedProcess[str]:
+def run_deployment(env: dict[str, str], stage: str, **extra_env: str) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
         ["bash", "-c", env["DEPLOY_SCRIPT"]],
-        env={**env, "FAIL_STAGE": stage},
+        env={**env, "FAIL_STAGE": stage, **extra_env},
         capture_output=True,
         text=True,
         timeout=20,
     )
 
 
-@pytest.mark.parametrize("stage", ["build", "preflight", "caddy"])
+@pytest.mark.parametrize("stage", ["pull", "preflight", "caddy"])
 def test_failed_preflight_leaves_live_release_untouched(
     deployment: tuple[Path, Path, str, dict[str, str]],
     stage: str,
@@ -112,6 +124,20 @@ def test_failed_preflight_leaves_live_release_untouched(
     assert len(git(live, "worktree", "list").splitlines()) == 1
 
 
+def test_live_booth_freeze_blocks_unless_forced(
+    deployment: tuple[Path, Path, str, dict[str, str]],
+) -> None:
+    live, temporary, _, env = deployment
+    blocked = run_deployment(env, "", LIVE_BOOTHS="2", FORCE_DEPLOY="false")
+    assert blocked.returncode == 1
+    assert "2 booth(s) are currently live" in blocked.stdout
+    assert " pull " not in (temporary / "calls").read_text()
+
+    forced = run_deployment(env, "", LIVE_BOOTHS="2", FORCE_DEPLOY="true")
+    assert forced.returncode == 0, forced.stdout + forced.stderr
+    assert (live / ".deploy-tag").read_text().strip() == "new-tag"
+
+
 def test_successful_deploy_uses_candidate_then_preserves_project_identity(
     deployment: tuple[Path, Path, str, dict[str, str]],
 ) -> None:
@@ -119,6 +145,7 @@ def test_successful_deploy_uses_candidate_then_preserves_project_identity(
     result = run_deployment(env, "")
     assert result.returncode == 0, result.stdout + result.stderr
     assert git(live, "rev-parse", "HEAD") == candidate
+    assert (live / ".deploy-tag").read_text().strip() == "new-tag"
     calls = (temporary / "calls").read_text().splitlines()
     compose_calls = [call.split("|") for call in calls if "docker|compose " in call]
     assert compose_calls
@@ -157,20 +184,34 @@ def test_failed_caddy_install_stops_container_replacement(
     assert not list(temporary.glob("voxbento-deploy.*"))
 
 
-def test_unhealthy_replacement_retains_rollback_images(
+def test_unhealthy_replacement_rolls_back_and_retains_images(
     deployment: tuple[Path, Path, str, dict[str, str]],
 ) -> None:
-    _, temporary, _, env = deployment
+    live, temporary, _, env = deployment
+    old_commit = git(live, "rev-parse", "HEAD")
     result = run_deployment(env, "health")
     assert result.returncode == 1, result.stdout + result.stderr
+    assert "rolling back to previous tag (prev-tag)" in result.stdout
+    assert git(live, "rev-parse", "HEAD") == old_commit
+    assert (live / ".deploy-tag").read_text().strip() == "prev-tag"
     calls = (temporary / "calls").read_text()
     assert "logs portal --tail=50" in calls
+    assert calls.count("up -d --no-build --remove-orphans") == 2
     assert "image prune" not in calls
     assert not list(temporary.glob("voxbento-deploy.*"))
 
 
-def test_portal_uses_image_code_and_keeps_persistent_data() -> None:
-    portal = yaml.safe_load((ROOT / "docker-compose.yml").read_text())["services"]["portal"]
+def test_portal_uses_ghcr_image_and_keeps_persistent_data() -> None:
+    compose = yaml.safe_load((ROOT / "docker-compose.yml").read_text())["services"]
+    portal = compose["portal"]
+    assert portal["image"].startswith("ghcr.io/fossasia/voxbento-portal:")
+    assert "build" not in portal
+    assert compose["floor-bot"]["image"].startswith("ghcr.io/fossasia/voxbento-floor-bot:")
+    assert "build" not in compose["floor-bot"]
     assert portal["volumes"] == ["portal-data:/data", "supertonic-cache:/root/.cache"]
     assert portal["env_file"] == [{"path": ".env", "required": False}]
     assert ".env" in (ROOT / ".dockerignore").read_text().splitlines()
+
+    relay = yaml.safe_load((ROOT / "docker-compose.relay.yml").read_text())["services"]["program-relay"]
+    assert relay["image"].startswith("ghcr.io/fossasia/voxbento-program-relay:")
+    assert "build" not in relay

@@ -392,6 +392,7 @@ jobs:
     # All host-facing URLs derived from CI_HOST. Change this single value
     # if the runner network setup ever differs.
     env:
+      COMPOSE_FILE: docker-compose.yml:docker-compose.build.yml
       CI_HOST: localhost
       PORTAL_PORT: 8000
       WEBRTC_PORT: 8889

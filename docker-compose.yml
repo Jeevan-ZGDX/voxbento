@@ -2,9 +2,7 @@ services:
 
   # ── FastAPI interpretation portal ─────────────────────────────
   portal:
-    build:
-      context: .
-      dockerfile: Dockerfile
+    image: ghcr.io/fossasia/voxbento-portal:${TAG:-main}
     env_file:
       - path: .env
         required: false
@@ -67,9 +65,7 @@ services:
 
   # ── Floor Bot Service ─────────────────────────────────────────
   floor-bot:
-    build:
-      context: ./floor-bot
-      dockerfile: Dockerfile
+    image: ghcr.io/fossasia/voxbento-floor-bot:${TAG:-main}
     environment:
       # Pass the docker-internal RTSP base
       MEDIAMTX_RTSP_BASE: "rtsp://mediamtx:8554"

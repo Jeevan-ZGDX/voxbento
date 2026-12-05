@@ -1,0 +1,13 @@
+# Local source build override for development and CI smoke tests.
+# Production pulls pre-built GHCR images from docker-compose.yml without this file.
+# Usage: docker compose -f docker-compose.yml -f docker-compose.build.yml up -d --build
+services:
+  portal:
+    build:
+      context: .
+      dockerfile: Dockerfile
+
+  floor-bot:
+    build:
+      context: ./floor-bot
+      dockerfile: Dockerfile

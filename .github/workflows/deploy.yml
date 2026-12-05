@@ -2,14 +2,25 @@ name: Deploy to Production
 
 on:
   workflow_run:
-    workflows: ["CI"]
+    workflows: ["Build & Push GHCR Images"]
     types:
       - completed
     branches:
       - main
 
-  # Manual trigger for rollbacks / forced re-deploy
+  # Manual trigger for one-click deploy or rollback to a specific tag/SHA
   workflow_dispatch:
+    inputs:
+      tag:
+        description: "GHCR image tag or commit SHA to deploy/rollback (defaults to main)"
+        required: false
+        default: ""
+        type: string
+      force_deploy:
+        description: "Bypass live-booth deploy freeze"
+        required: false
+        default: false
+        type: boolean
 
 concurrency:
   group: deploy-production
@@ -23,20 +34,25 @@ jobs:
     if: ${{ github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success' }}
     name: SSH deploy → voxbento.com
     runs-on: ubuntu-latest
+    environment: production
 
     steps:
-      - name: Checkout (for reference — actual code pull happens on server)
+      - name: Checkout (for reference — server pulls GHCR images)
         uses: actions/checkout@v7.0.1
 
-      # ── SSH into the production server and pull latest code ──────────────
+      # ── SSH into the production server and pull pre-built GHCR images ──────
       - name: Deploy via SSH
         uses: appleboy/ssh-action@v1.2.5
+        env:
+          DEPLOY_TAG: ${{ inputs.tag || github.event.workflow_run.head_sha || 'main' }}
+          FORCE_DEPLOY: ${{ inputs.force_deploy || 'false' }}
         with:
           host: ${{ secrets.PROD_HOST }}
           username: ${{ secrets.PROD_USER }}
           key: ${{ secrets.PROD_SSH_KEY }}
           port: 22
-          # Timeout: 5 minutes (alembic migrations + docker restart can take ~60s)
+          envs: DEPLOY_TAG,FORCE_DEPLOY
+          # Timeout: 5 minutes (pull + alembic migrations + restart)
           command_timeout: 5m
           script: |
             set -e
@@ -44,24 +60,46 @@ jobs:
             echo "=== Deploying to production: $(date) ==="
             cd /home/ubuntu/voxbento
 
-            # Validate in a separate checkout: the current portal may still bind
-            # the live source directory until this deployment replaces it.
             deployment_dir="$PWD"
             test -z "$(git status --porcelain --untracked-files=no)"
+
+            deploy_tag="${DEPLOY_TAG:-main}"
+            previous_tag=""
+            if [ -f "$deployment_dir/.deploy-tag" ]; then
+              previous_tag=$(cat "$deployment_dir/.deploy-tag")
+            fi
+            previous_commit=$(git rev-parse HEAD)
+
+            compose() { docker compose --project-name voxbento "$@"; }
+
+            # ── Deploy freeze while booths are live (overridable) ───────────
+            if [ "${FORCE_DEPLOY:-false}" != "true" ]; then
+              portal_cid=$(compose ps -q portal 2>/dev/null || true)
+              if [ -n "$portal_cid" ]; then
+                live_booths=$(compose exec -T portal uv run python -c $'import asyncio\nfrom sqlalchemy import func, select\nfrom portal.database import async_session\nfrom portal.models import BoothLiveState\nasync def main():\n    async with async_session() as s:\n        r = await s.execute(select(func.count()).select_from(BoothLiveState).where(BoothLiveState.broadcast_unlocked.is_(True)))\n        print(r.scalar_one())\nasyncio.run(main())' 2>/dev/null || echo "0")
+                if [ "${live_booths:-0}" -gt 0 ]; then
+                  echo "ERROR: $live_booths booth(s) are currently live. Re-run with force_deploy=true to override."
+                  exit 1
+                fi
+              fi
+            fi
+
+            # ── Validate candidate checkout & pull GHCR images ──────────────
             git fetch origin main
             candidate_commit=$(git rev-parse origin/main)
+            if git rev-parse --verify "${deploy_tag}^{commit}" >/dev/null 2>&1; then
+              candidate_commit=$(git rev-parse "${deploy_tag}^{commit}")
+            fi
             candidate_dir=$(mktemp -d "${TMPDIR:-/tmp}/voxbento-deploy.XXXXXX")
             git worktree add --detach "$candidate_dir" "$candidate_commit"
             trap 'git -C "$deployment_dir" worktree remove --force "$candidate_dir"' EXIT
             cd "$candidate_dir"
             umask 077
             cp "$deployment_dir/.env" .env
+            export TAG="$deploy_tag"
 
-            # Keep image tags, networks and persistent volumes under the existing
-            # project name even when Compose runs in a temporary checkout.
-            compose() { docker compose --project-name voxbento "$@"; }
-            echo "--- building deployment images ---"
-            compose build
+            echo "--- pulling GHCR images (TAG=$TAG) ---"
+            compose pull
 
             echo "--- validating production configuration ---"
             compose run --rm --no-deps portal \
@@ -84,7 +122,6 @@ jobs:
             fi
             # RTMPS-only ingest lives in docker-compose.rtmps.yml (the relay file also opens it).
             # Never let a deploy without either file close a listening RTMPS port.
-            # `compose` is the project-scoped `docker compose` wrapper defined above.
             rtmps_open=$(docker ps -q --filter label=com.docker.compose.project=voxbento \
               --filter label=com.docker.compose.service=mediamtx --filter publish=1936)
             if [ -n "$rtmps_open" ] && ! compose config | grep -q MTX_RTMPSADDRESS; then
@@ -94,63 +131,61 @@ jobs:
               exit 1
             fi
 
-            # Only advance the live checkout after all preflight checks pass.
+            # ── Pre-deploy SQLite backup ────────────────────────────────────
+            backup_dir="/var/backups/voxbento"
+            mkdir -p "$backup_dir" 2>/dev/null || true
+            portal_cid=$(compose ps -q portal 2>/dev/null || true)
+            if [ -n "$portal_cid" ] && [ -d "$backup_dir" ]; then
+              backup_file="$backup_dir/interpretation-predeploy-$(date -u +%Y%m%dT%H%M%SZ).db"
+              compose exec -T portal python -c \
+                "import sqlite3, os; src = '/data/interpretation.db'; dst = '/tmp/predeploy-backup.db'; os.path.exists(src) and sqlite3.connect(src).backup(sqlite3.connect(dst))" \
+                && docker cp "$portal_cid:/tmp/predeploy-backup.db" "$backup_file" 2>/dev/null || true
+            fi
+
+            # ── Advance live checkout and Caddy only after preflight passes ──
             cd "$deployment_dir"
-            git checkout main
-            git merge --ff-only "$candidate_commit"
+            git checkout --detach "$candidate_commit"
             if [ -f Caddyfile ]; then
-              # Rename on the same filesystem: Caddy must never read a partial copy.
               sudo install -m 644 Caddyfile /etc/caddy/Caddyfile.next
               sudo mv -f /etc/caddy/Caddyfile.next /etc/caddy/Caddyfile
               sudo systemctl reload caddy
               echo "Caddy config updated and reloaded"
             fi
 
-            # ── Apply changes from docker-compose.yml ──────────────────────
-            # Images were built and validated above. 'up' recreates changed services,
-            # including the portal, so a second explicit restart is unnecessary.
-            echo "--- docker compose up -d ---"
+            # ── Start pulled GHCR images ────────────────────────────────────
+            echo "--- docker compose up -d (TAG=$TAG) ---"
             compose up -d --no-build --remove-orphans
 
-            # ── Wait for portal health ──────────────────────────────────────
+            # ── Wait for portal health (with automatic rollback) ────────────
             echo "--- waiting for portal health ---"
+            healthy=0
             for i in $(seq 1 30); do
               status=$(curl -s -o /dev/null -w '%{http_code}' http://localhost:8000/healthz 2>/dev/null || echo "000")
               echo "  attempt $i/30: HTTP $status"
               if [ "$status" = "200" ]; then
                 echo "Portal is healthy!"
+                healthy=1
                 break
-              fi
-              if [ "$i" = "30" ]; then
-                echo "ERROR: Portal did not become healthy within 90s"
-                compose logs portal --tail=50
-                exit 1
               fi
               sleep 3
             done
 
-            # Keep the previous images available until the replacement stack is
-            # healthy. This preserves rollback options during a failed rollout.
+            if [ "$healthy" != "1" ]; then
+              echo "ERROR: Portal did not become healthy within 90s"
+              compose logs portal --tail=50
+              if [ -n "$previous_tag" ] && [ "$previous_tag" != "$deploy_tag" ]; then
+                echo "--- rolling back to previous tag ($previous_tag) ---"
+                git checkout --detach "$previous_commit"
+                TAG="$previous_tag" compose up -d --no-build --remove-orphans || true
+              fi
+              exit 1
+            fi
+
+            printf '%s\n' "$deploy_tag" > "$deployment_dir/.deploy-tag"
+
+            # Keep previous images available until replacement stack is healthy.
             echo "--- cleaning up unused images ---"
             docker image prune -f
-
-            # The rootless Jitsi layout uses new volumes. Remove the five
-            # pre-rootless generated-config volumes once no container uses them.
-            echo "--- cleaning up legacy Jitsi volumes ---"
-            for legacy_jitsi_volume in \
-              voxbento_jitsi-web-config \
-              voxbento_jitsi-prosody-config \
-              voxbento_jitsi-prosody-plugins \
-              voxbento_jitsi-jicofo-config \
-              voxbento_jitsi-jvb-config; do
-              if docker volume inspect "$legacy_jitsi_volume" >/dev/null 2>&1; then
-                if docker volume rm "$legacy_jitsi_volume"; then
-                  echo "Removed $legacy_jitsi_volume"
-                else
-                  echo "WARNING: Could not remove $legacy_jitsi_volume; it may still be in use"
-                fi
-              fi
-            done
 
             echo "=== Deploy complete: $(date) ==="
             compose ps
